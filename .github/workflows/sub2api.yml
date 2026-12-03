@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "17 23 * * *"
+    - cron: "15 4 * * *"  # 北京时间 12:15 (UTC 04:15)
   workflow_dispatch:
 
 permissions:
@@ -41,6 +41,8 @@ jobs:
       SUB2API_USER_ID: ${{ secrets.SUB2API_USER_ID }}
       SUB2API_PROXY: ${{ secrets.SUB2API_PROXY }}
       SUB2API_WAIT_SECONDS: ${{ secrets.SUB2API_WAIT_SECONDS }}
+      SUB2API_LOTTERY_DRAWS: ${{ secrets.SUB2API_LOTTERY_DRAWS || '10' }}
+      SUB2API_LOTTERY_BOOST: ${{ secrets.SUB2API_LOTTERY_BOOST || 'false' }}
       PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
       BARK_URL: ${{ secrets.BARK_URL }}
       WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}

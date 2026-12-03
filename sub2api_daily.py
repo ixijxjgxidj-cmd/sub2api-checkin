@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -28,6 +29,11 @@ CHECKIN_STATUS_PATH = "/api/v1/redeem/checkin/status"
 CHECKIN_PATH = "/api/v1/redeem/checkin"
 ALT_CHECKIN_STATUS_PATH = "/api/v1/check-in/status"
 ALT_CHECKIN_PATH = "/api/v1/check-in"
+LOTTERY_STATUS_PATH = "/api/v1/lottery/status"
+LOTTERY_SINGLE_PATH = "/api/v1/lottery"
+LOTTERY_BATCH_PATH = "/api/v1/lottery/draw-batch"
+LOTTERY_DRAWS_ENV = "SUB2API_LOTTERY_DRAWS"
+LOTTERY_BOOST_ENV = "SUB2API_LOTTERY_BOOST"
 
 ACCOUNTS_ENV = "SUB2API_ACCOUNTS"
 SESSIONS_ENV = "SUB2API_SESSIONS"
@@ -1093,7 +1099,168 @@ def build_summary(results: Sequence[RunResult]) -> Dict[str, Any]:
     }
 
 
-def build_report(results: Sequence[RunResult], summary: Dict[str, Any]) -> str:
+
+
+def _parse_lottery_draws_result(draws: List[Dict[str, Any]]) -> str:
+    free_total = Decimal("0")
+    paid_total = Decimal("0")
+    activity_total = Decimal("0")
+    miss_count = 0
+    other_wins: List[str] = []
+    for d in draws:
+        if not isinstance(d, dict):
+            continue
+        status = str(d.get("status") or "").lower()
+        ptype = str(d.get("prize_type") or "none").lower()
+        amt = parse_decimal(
+            d.get("prize_amount_actual")
+            if d.get("prize_amount_actual") is not None
+            else d.get("prize_amount")
+        ) or Decimal("0")
+        if status != "win" or ptype == "none" or amt <= 0:
+            miss_count += 1
+        elif ptype == "free":
+            free_total += amt
+        elif ptype == "paid":
+            paid_total += amt
+        elif ptype == "activity":
+            activity_total += amt
+        else:
+            other_wins.append(f"{ptype}+{format_decimal(amt)}")
+    parts: List[str] = []
+    if free_total > 0:
+        parts.append(f"免费+{format_decimal(free_total)}")
+    if paid_total > 0:
+        parts.append(f"付费+{format_decimal(paid_total)}")
+    if activity_total > 0:
+        parts.append(f"活跃度+{format_decimal(activity_total)}")
+    parts.extend(other_wins)
+    if miss_count > 0:
+        parts.append(f"未中奖{miss_count}次")
+    return "，".join(parts) if parts else "完成"
+
+
+def run_lottery_for_account(
+    client: Sub2APIClient,
+    account: Account,
+    target_draws: int,
+    boost: bool = False,
+) -> Dict[str, Any]:
+    if target_draws <= 0:
+        return {"ok": True, "skipped": True, "message": ""}
+    token = account.access_token
+    if not token:
+        token = client.login(account)
+    try:
+        st_code, st_payload = client._request(account, "GET", LOTTERY_STATUS_PATH, token=token)
+    except APIError as err:
+        if err.status in (404, 405):
+            return {"ok": True, "skipped": True, "message": "站点未开启抽奖接口"}
+        return {"ok": False, "skipped": False, "message": f"抽奖状态查询失败: {sanitize_message(err, account)}"}
+    except SessionExpired:
+        token = client.recover(account)
+        st_code, st_payload = client._request(account, "GET", LOTTERY_STATUS_PATH, token=token)
+
+    if not 200 <= st_code < 300:
+        return {"ok": False, "skipped": False, "message": f"抽奖状态查询失败 (HTTP {st_code})"}
+
+    data = response_data(st_payload)
+    if not isinstance(data, dict) or not data.get("enabled"):
+        return {"ok": True, "skipped": True, "message": "站点未开启抽奖"}
+
+    daily_limit = int(data.get("daily_draw_limit") or 0)
+    today_draws = int(data.get("today_draws") or 0)
+    today_remaining = int(data.get("today_remaining") if data.get("today_remaining") is not None else -1)
+
+    if not data.get("can_draw"):
+        reason = str(data.get("unavailable_reason") or "当前不可抽奖")
+        return {"ok": True, "skipped": True, "message": f"{reason} ({today_draws}/{daily_limit})"}
+
+    to_draw = min(target_draws, today_remaining) if (daily_limit > 0 and today_remaining >= 0) else target_draws
+    if to_draw <= 0:
+        return {"ok": True, "skipped": True, "message": f"今日抽奖次数已用完 ({today_draws}/{daily_limit})"}
+
+    costs = data.get("costs") or {}
+    cost_type = ""
+    for candidate in ("free", "activity", "paid"):
+        c_info = costs.get(candidate) or {}
+        if isinstance(c_info, dict) and c_info.get("enabled"):
+            cost_type = candidate
+            break
+    if not cost_type and int(data.get("bonus_draws") or 0) > 0:
+        cost_type = "bonus"
+    if not cost_type:
+        return {"ok": True, "skipped": True, "message": "无可用的抽奖消耗方式"}
+
+    batch_info = data.get("batch_draw") or {}
+    batch_enabled = bool(batch_info.get("enabled"))
+    batch_max = max(1, int(batch_info.get("max_count") or 3))
+    batch_size = min(3, batch_max) if batch_enabled else 1
+
+    all_draws: List[Dict[str, Any]] = []
+    batch_calls = 0
+    single_calls = 0
+    remaining = to_draw
+
+    while remaining > 0:
+        if batch_enabled and batch_size > 1 and remaining >= batch_size:
+            req_body = {
+                "cost_type": cost_type,
+                "count": batch_size,
+                "idempotency_key": str(uuid.uuid4()),
+                "boost": bool(boost),
+            }
+            code, resp_payload = client._request(
+                account, "POST", LOTTERY_BATCH_PATH, token=token, json_body=req_body
+            )
+            batch_calls += 1
+            if not 200 <= code < 300:
+                msg = sanitize_message(response_message(resp_payload) or f"HTTP {code}", account)
+                return {"ok": False, "skipped": False, "message": f"三联抽失败: {msg}"}
+            rdata = response_data(resp_payload)
+            draws_list = rdata.get("draws") if isinstance(rdata, dict) else None
+            if isinstance(draws_list, list):
+                all_draws.extend(draws_list)
+            remaining -= batch_size
+        else:
+            req_body = {
+                "cost_type": cost_type,
+                "idempotency_key": str(uuid.uuid4()),
+                "boost": bool(boost),
+            }
+            code, resp_payload = client._request(
+                account, "POST", LOTTERY_SINGLE_PATH, token=token, json_body=req_body
+            )
+            single_calls += 1
+            if not 200 <= code < 300:
+                msg = sanitize_message(response_message(resp_payload) or f"HTTP {code}", account)
+                return {"ok": False, "skipped": False, "message": f"单抽失败: {msg}"}
+            rdata = response_data(resp_payload)
+            if isinstance(rdata, dict):
+                draw_obj = rdata.get("draw") if isinstance(rdata.get("draw"), dict) else rdata
+                all_draws.append(draw_obj)
+            remaining -= 1
+
+    plan_desc = []
+    if batch_calls:
+        plan_desc.append(f"{batch_calls}×{batch_size}联抽")
+    if single_calls:
+        plan_desc.append(f"{single_calls}×单抽")
+    plan_str = "+".join(plan_desc)
+    outcome = _parse_lottery_draws_result(all_draws)
+    return {
+        "ok": True,
+        "skipped": False,
+        "draws": len(all_draws) or to_draw,
+        "message": f"抽奖{to_draw}次({plan_str}): {outcome}",
+    }
+
+
+def build_report(
+    results: Sequence[RunResult],
+    summary: Dict[str, Any],
+    lottery_notes: Optional[Dict[int, str]] = None,
+) -> str:
     lines = [
         "Sub2API Daily",
         "账号：%d；已领取：%d；今日已签：%d；失败：%d"
@@ -1104,6 +1271,8 @@ def build_report(results: Sequence[RunResult], summary: Dict[str, Any]) -> str:
             "%s 账号%d %s：%s"
             % ("✅" if result.ok else "❌", result.index, result.label, result.message)
         )
+        if lottery_notes and result.index in lottery_notes and lottery_notes[result.index]:
+            lines.append("   🎰 %s" % lottery_notes[result.index])
     return "\n".join(lines)
 
 
@@ -1230,18 +1399,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         wait_seconds=wait_seconds,
         proxy=env_text(PROXY_ENV),
     )
+    try:
+        lottery_draws = max(0, int(env_text(LOTTERY_DRAWS_ENV) or "0"))
+    except ValueError:
+        lottery_draws = 0
+    lottery_boost = env_text(LOTTERY_BOOST_ENV).lower() in ("1", "true", "yes")
+
     results: List[RunResult] = []
+    lottery_notes: Dict[int, str] = {}
     for index, account in enumerate(accounts, 1):
         if index not in selected:
             continue
         result = run_account(index, account, client, query_only=args.query)
         results.append(result)
         emit(result.as_dict())
+        if lottery_draws > 0 and not args.query and result.ok:
+            try:
+                lres = run_lottery_for_account(client, account, lottery_draws, boost=lottery_boost)
+            except Sub2APIError as lerr:
+                lres = {"ok": False, "skipped": False, "message": f"抽奖异常: {sanitize_message(lerr, account)}"}
+            if lres.get("message"):
+                lottery_notes[index] = lres["message"]
+                emit(
+                    {
+                        "type": "lottery",
+                        "provider": PROVIDER,
+                        "index": index,
+                        "label": account.label,
+                        "ok": bool(lres.get("ok")),
+                        "message": lres["message"],
+                    }
+                )
 
     summary = build_summary(results)
     emit(summary)
     if not args.no_notify:
-        notify_all("Sub2API Daily", build_report(results, summary))
+        notify_all("Sub2API Daily", build_report(results, summary, lottery_notes))
     return 0 if summary["ok"] else 1
 
 
