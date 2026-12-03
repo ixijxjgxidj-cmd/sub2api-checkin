@@ -26,6 +26,8 @@ LOGIN_PATH = "/api/v1/auth/login"
 REFRESH_PATH = "/api/v1/auth/refresh"
 CHECKIN_STATUS_PATH = "/api/v1/redeem/checkin/status"
 CHECKIN_PATH = "/api/v1/redeem/checkin"
+ALT_CHECKIN_STATUS_PATH = "/api/v1/check-in/status"
+ALT_CHECKIN_PATH = "/api/v1/check-in"
 
 ACCOUNTS_ENV = "SUB2API_ACCOUNTS"
 SESSIONS_ENV = "SUB2API_SESSIONS"
@@ -704,6 +706,16 @@ class Sub2APIClient:
         if status in (404, 405):
             status, payload = self._request(account, "GET", CHECKIN_PATH, token=token)
             source = "legacy"
+        if status in (404, 405):
+            try:
+                alt_status, alt_payload = self._request(
+                    account, "GET", ALT_CHECKIN_STATUS_PATH, token=token
+                )
+            except APIError:
+                alt_status, alt_payload = status, payload
+            if 200 <= alt_status < 300:
+                status, payload = alt_status, alt_payload
+                source = "check-in"
         if is_checkin_forbidden_response(payload):
             raise APIError(
                 "Sub2API check-in is not available for this account",
@@ -757,7 +769,11 @@ class Sub2APIClient:
                     source=source,
                     enabled=data["enabled"],
                     checked_in_today=data["checked_in_today"],
-                    reward_amount=parse_decimal(data.get("reward_amount")),
+                    reward_amount=parse_decimal(
+                        data.get("reward_amount")
+                        if data.get("reward_amount") is not None
+                        else data.get("today_reward")
+                    ),
                     reward_min=parse_decimal(data.get("reward_min")),
                     reward_max=parse_decimal(data.get("reward_max")),
                 ),
@@ -780,8 +796,9 @@ class Sub2APIClient:
             code="INVALID_RESPONSE",
         )
 
-    def claim(self, account: Account, token: str) -> Tuple[int, Any]:
-        return self._request(account, "POST", CHECKIN_PATH, token=token)
+    def claim(self, account: Account, token: str, source: str = "status") -> Tuple[int, Any]:
+        path = ALT_CHECKIN_PATH if source == "check-in" else CHECKIN_PATH
+        return self._request(account, "POST", path, token=token)
 
 
 def claim_data(payload: Any) -> Dict[str, Any]:
@@ -839,10 +856,10 @@ def run_account(
                 source=before.source,
             )
 
-        claim_status, payload = client.claim(account, token)
+        claim_status, payload = client.claim(account, token, source=before.source)
         if claim_status in (401, 403):
             token = client.recover(account)
-            claim_status, payload = client.claim(account, token)
+            claim_status, payload = client.claim(account, token, source=before.source)
         if claim_status == 409 or response_code(payload).upper() == "DAILY_CHECKIN_ALREADY_DONE":
             try:
                 after, after_status = client.status(account, token)
@@ -910,7 +927,12 @@ def run_account(
             )
 
         data = claim_data(payload)
-        reward = parse_decimal(data.get("reward_amount"))
+        raw_reward = (
+            data.get("reward_amount")
+            if data.get("reward_amount") is not None
+            else (data.get("today_reward") if before.source == "check-in" else None)
+        )
+        reward = parse_decimal(raw_reward)
         new_balance = parse_decimal(data.get("new_balance"))
         checked_at = str(data.get("checked_in_at") or "")
         if reward is None or reward < 0:
@@ -922,27 +944,28 @@ def run_account(
                 http_status=claim_status,
                 source=before.source,
             )
-        if new_balance is None:
-            return RunResult(
-                index=index,
-                label=label,
-                status="UNCONFIRMED",
-                message="领取响应缺少有效的 new_balance",
-                http_status=claim_status,
-                reward_amount=reward,
-                source=before.source,
-            )
-        if not valid_rfc3339(checked_at):
-            return RunResult(
-                index=index,
-                label=label,
-                status="UNCONFIRMED",
-                message="领取响应缺少有效的 checked_in_at",
-                http_status=claim_status,
-                reward_amount=reward,
-                new_balance=new_balance,
-                source=before.source,
-            )
+        if before.source != "check-in":
+            if new_balance is None:
+                return RunResult(
+                    index=index,
+                    label=label,
+                    status="UNCONFIRMED",
+                    message="领取响应缺少有效的 new_balance",
+                    http_status=claim_status,
+                    reward_amount=reward,
+                    source=before.source,
+                )
+            if not valid_rfc3339(checked_at):
+                return RunResult(
+                    index=index,
+                    label=label,
+                    status="UNCONFIRMED",
+                    message="领取响应缺少有效的 checked_in_at",
+                    http_status=claim_status,
+                    reward_amount=reward,
+                    new_balance=new_balance,
+                    source=before.source,
+                )
 
         if client.wait_seconds:
             client.sleeper(client.wait_seconds)
