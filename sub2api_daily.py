@@ -701,11 +701,25 @@ class Sub2APIClient:
         )
 
     def status(self, account: Account, token: str) -> Tuple[CheckinStatus, int]:
-        status, payload = self._request(account, "GET", CHECKIN_STATUS_PATH, token=token)
+        first_err = None
         source = "status"
+        try:
+            status, payload = self._request(account, "GET", CHECKIN_STATUS_PATH, token=token)
+        except APIError as err:
+            if err.status not in (404, 405):
+                raise
+            first_err = err
+            status, payload = err.status, {}
         if status in (404, 405):
-            status, payload = self._request(account, "GET", CHECKIN_PATH, token=token)
-            source = "legacy"
+            try:
+                status, payload = self._request(account, "GET", CHECKIN_PATH, token=token)
+                source = "legacy"
+                first_err = None
+            except APIError as err:
+                if err.status not in (404, 405):
+                    raise
+                first_err = first_err or err
+                status, payload = err.status, {}
         if status in (404, 405):
             try:
                 alt_status, alt_payload = self._request(
@@ -716,6 +730,9 @@ class Sub2APIClient:
             if 200 <= alt_status < 300:
                 status, payload = alt_status, alt_payload
                 source = "check-in"
+                first_err = None
+        if first_err is not None:
+            raise first_err
         if is_checkin_forbidden_response(payload):
             raise APIError(
                 "Sub2API check-in is not available for this account",
