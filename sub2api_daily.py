@@ -190,6 +190,8 @@ def sanitize_message(message: Any, account: Optional[Account] = None) -> str:
         "WECOM_WEBHOOK",
         "DINGTALK_WEBHOOK",
         "GENERIC_WEBHOOK_URL",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
         PROXY_ENV,
     ):
         value = env_text(name)
@@ -1106,6 +1108,43 @@ def notify_all(title: str, content: str) -> None:
             _post_notification(generic, {"title": title, "content": content})
         except requests.RequestException:
             pass
+    tg_token = env_text("TELEGRAM_BOT_TOKEN")
+    tg_chat_id = env_text("TELEGRAM_CHAT_ID")
+    if tg_token and tg_chat_id:
+        tg_host = (env_text("TELEGRAM_API_HOST") or "https://api.telegram.org").rstrip("/")
+        tg_thread_id = env_text("TELEGRAM_THREAD_ID")
+        tg_url = "%s/bot%s/sendMessage" % (tg_host, tg_token)
+        tg_text = content if content.startswith(title) else "%s\n%s" % (title, content)
+        # Split into chunks <= 4000 chars for Telegram limit (4096)
+        chunks = []
+        current = []
+        current_len = 0
+        for line in tg_text.split("\n"):
+            line_len = len(line) + 1
+            if current and current_len + line_len > 4000:
+                chunks.append("\n".join(current))
+                current = [line]
+                current_len = len(line)
+            else:
+                current.append(line)
+                current_len += line_len
+        if current:
+            chunks.append("\n".join(current))
+        for chunk in chunks:
+            payload: Dict[str, Any] = {
+                "chat_id": tg_chat_id,
+                "text": chunk,
+                "disable_web_page_preview": True,
+            }
+            if tg_thread_id:
+                try:
+                    payload["message_thread_id"] = int(tg_thread_id)
+                except ValueError:
+                    pass
+            try:
+                _post_notification(tg_url, payload)
+            except requests.RequestException:
+                pass
 
 
 def build_parser() -> argparse.ArgumentParser:
