@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "15 4 * * *"  # 北京时间 12:15 (UTC 04:15)
+    - cron: "19 4 * * *"  # 北京时间 12:19 (UTC 04:19)
   workflow_dispatch:
 
 permissions:
