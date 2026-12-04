@@ -1211,7 +1211,7 @@ def run_lottery_for_account(
                 "boost": bool(boost),
             }
             code, resp_payload = client._request(
-                account, "POST", LOTTERY_BATCH_PATH, token=token, json_body=req_body
+                account, "POST", LOTTERY_BATCH_PATH, token=token, body=req_body
             )
             batch_calls += 1
             if not 200 <= code < 300:
@@ -1229,7 +1229,7 @@ def run_lottery_for_account(
                 "boost": bool(boost),
             }
             code, resp_payload = client._request(
-                account, "POST", LOTTERY_SINGLE_PATH, token=token, json_body=req_body
+                account, "POST", LOTTERY_SINGLE_PATH, token=token, body=req_body
             )
             single_calls += 1
             if not 200 <= code < 300:
