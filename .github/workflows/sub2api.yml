@@ -82,3 +82,4 @@ jobs:
           name: sub2api-report
           path: sub2api-report.jsonl
           if-no-files-found: ignore
+# schedule-sync: 2026-12-06-public
